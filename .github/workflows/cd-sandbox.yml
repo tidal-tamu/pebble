@@ -86,7 +86,7 @@ jobs:
           import asyncio, logging, os, sys, time, types
           sys.path.insert(0, '/app')
           import bot
-          if os.environ['CASE'] == 'bad':
+          if os.environ.get('CASE', 'old') == 'bad':
               sys.exit(1)
           logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
           bot.logger = logging.getLogger('__main__')
