@@ -5,22 +5,68 @@ on:
 permissions:
   contents: read
 jobs:
-  sandbox:
+  publish-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      good: ${{ steps.images.outputs.good }}
+      bad: ${{ steps.images.outputs.bad }}
+      good_id: ${{ steps.images.outputs.good_id }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Test image delivery and rollback on the disposable runner
+      - id: images
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          lab=$(mktemp -d)
-          project="pebblelab${GITHUB_RUN_ID}x${GITHUB_RUN_ATTEMPT}"
+          project=pebblelab
+          repo=ghcr.io/tidal-tamu/pebble-cicd-test
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/orgs/tidal-tamu/packages/container/pebble-cicd-test)
+          [[ "$status" == 404 ]]
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           base="$project:base"
           docker build --platform linux/amd64 --provenance=false -t "$base" .
           docker run --rm --platform linux/amd64 --network none "$base" python -c 'import bot'
+          for kind in good bad; do
+            tag="$repo:$kind"
+            printf 'FROM %s\nENV CASE=%s\n' "$base" "$kind" | docker build --platform linux/amd64 --provenance=false -q -t "$tag" -
+            if [[ $kind != old ]]; then
+              docker push "$tag" | tee "$kind.log"
+              digest=$(awk '/digest: sha256:/ {print $3}' "$kind.log")
+              [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+              echo "$kind=$digest" >> "$GITHUB_OUTPUT"
+              echo "${kind}_id=$(docker image inspect -f '{{.Id}}' "$tag")" >> "$GITHUB_OUTPUT"
+            fi
+          done
+  sandbox:
+    needs: publish-test
+    environment: cd-testing
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOOD: ${{ needs.publish-test.outputs.good }}
+          BAD: ${{ needs.publish-test.outputs.bad }}
+          EXPECTED: ${{ needs.publish-test.outputs.good_id }}
+        run: |
+          set -euo pipefail
+          project=pebblelab
+          lab=$(mktemp -d)
+          repo=ghcr.io/tidal-tamu/pebble-cicd-test
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$project:old" .
           cp compose.yaml "$lab/"
           cp ops/pebble-release "$lab/source"
           cd "$lab"
@@ -49,28 +95,15 @@ jobs:
           time.sleep(600)
           PY
           dc=(docker compose -p "$project" -f compose.yaml -f compose.override.yaml -f compose.release.yaml)
-          docker run -d --name "$project-reg" -p 127.0.0.1::5000 registry:2
-          trap 'docker rm -fv "$project-reg"; "${dc[@]}" down -v' EXIT
-          addr=$(docker port "$project-reg" 5000/tcp)
-          [[ $addr =~ ^127\.0\.0\.1:[0-9]+$ ]]
-          curl -fsS --retry 5 --retry-connrefused "http://$addr/v2/"
-          repo="$addr/$project"
+          trap '"${dc[@]}" down -v' EXIT
+          echo "$GOOD" > good.digest
+          echo "$BAD" > bad.digest
+          echo "$EXPECTED" > good.id
           sed -e 's|cd /opt/pebble|:|' -e "s|ghcr.io/tidal-tamu/pebble|$repo|" \
             -e "s/-p pebble /-p $project /" -e "s/pebble-rollback:previous/$project:previous/g" source > release
           grep -Fq "image=\"$repo@" release
-          ! grep -Eq '/opt/pebble|ghcr.io' release || exit 1
-          for kind in old good bad; do
-            tag="$repo:$kind"
-            printf 'FROM %s\nENV CASE=%s\n' "$base" "$kind" | docker build --platform linux/amd64 --provenance=false -q -t "$tag" -
-            if [[ $kind != old ]]; then
-              docker push "$tag" | tee "$kind.log"
-              digest=$(awk '/digest: sha256:/ {print $3}' "$kind.log")
-              [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
-              echo "$digest" > "$kind.digest"
-              docker image inspect -f '{{.Id}}' "$tag" > "$kind.id"
-            fi
-          done
-          printf 'services:\n  pebble:\n    image: "%s:old"\n' "$repo" > compose.release.yaml
+          ! grep -Eq '/opt/pebble|ghcr.io/tidal-tamu/pebble@' release || exit 1
+          printf 'services:\n  pebble:\n    image: "%s:old"\n' "$project" > compose.release.yaml
           "${dc[@]}" up -d --no-build --pull never
           "${dc[@]}" exec -T pebble sh -c 'echo kept > /app/data/probe'
           id_now() { "${dc[@]}" ps -q pebble; }
@@ -94,3 +127,20 @@ jobs:
           [[ $(docker inspect -f '{{.Image}}' "$(id_now)") == "$(cat good.id)" ]]
           test "$("${dc[@]}" exec -T pebble cat /app/data/probe)" = kept
           echo "PASS rollback and volume"
+  cleanup:
+    needs: [publish-test, sandbox]
+    if: always() && needs.publish-test.outputs.good != ''
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GOOD: ${{ needs.publish-test.outputs.good }}
+          BAD: ${{ needs.publish-test.outputs.bad }}
+        run: |
+          path=orgs/tidal-tamu/packages/container/pebble-cicd-test
+          gh api "$path/versions" | jq -e --arg g "$GOOD" --arg b "$BAD" 'length > 0 and all(.[]; .name == $g or .name == $b)'
+          gh api -X DELETE "$path"
+          echo 'Test package deleted'
