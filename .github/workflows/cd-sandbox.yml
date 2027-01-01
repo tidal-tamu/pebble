@@ -1,0 +1,96 @@
+name: Temporary Pebble CD sandbox
+on:
+  push:
+    branches: [feat/ci-cd-pipeline]
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test image delivery and rollback on the disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab=$(mktemp -d)
+          project="pebblelab${GITHUB_RUN_ID}x${GITHUB_RUN_ATTEMPT}"
+          base="$project:base"
+          docker build --platform linux/amd64 --provenance=false -t "$base" .
+          docker run --rm --platform linux/amd64 --network none "$base" python -c 'import bot'
+          cp compose.yaml "$lab/"
+          cp ops/pebble-release "$lab/source"
+          cd "$lab"
+          touch .env
+          echo '{}' > service_account.json
+          cat > compose.override.yaml <<'YAML'
+          services:
+            pebble:
+              platform: linux/amd64
+              network_mode: none
+              restart: "no"
+              command: ["python", "/lab.py"]
+              volumes:
+                - ./lab.py:/lab.py:ro
+          YAML
+          cat > lab.py <<'PY'
+          import asyncio, logging, os, sys, time, types
+          sys.path.insert(0, '/app')
+          import bot
+          if os.environ['CASE'] == 'bad':
+              sys.exit(1)
+          logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
+          bot.logger = logging.getLogger('__main__')
+          fake = types.SimpleNamespace(user=types.SimpleNamespace(id=1))
+          asyncio.run(bot.PebbleBot.on_ready(fake))
+          time.sleep(600)
+          PY
+          dc=(docker compose -p "$project" -f compose.yaml -f compose.override.yaml -f compose.release.yaml)
+          docker run -d --name "$project-reg" -p 127.0.0.1::5000 registry:2
+          trap 'docker rm -fv "$project-reg"; "${dc[@]}" down -v' EXIT
+          addr=$(docker port "$project-reg" 5000/tcp)
+          [[ $addr =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          curl -fsS --retry 5 --retry-connrefused "http://$addr/v2/"
+          repo="$addr/$project"
+          sed -e 's|cd /opt/pebble|:|' -e "s|ghcr.io/tidal-tamu/pebble|$repo|" \
+            -e "s/-p pebble /-p $project /" -e "s/pebble-rollback:previous/$project:previous/g" source > release
+          grep -Fq "image=\"$repo@" release
+          ! grep -Eq '/opt/pebble|ghcr.io' release || exit 1
+          for kind in old good bad; do
+            tag="$repo:$kind"
+            printf 'FROM %s\nENV CASE=%s\n' "$base" "$kind" | docker build --platform linux/amd64 --provenance=false -q -t "$tag" -
+            if [[ $kind != old ]]; then
+              docker push "$tag" | tee "$kind.log"
+              digest=$(awk '/digest: sha256:/ {print $3}' "$kind.log")
+              [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+              echo "$digest" > "$kind.digest"
+              docker image inspect -f '{{.Id}}' "$tag" > "$kind.id"
+            fi
+          done
+          printf 'services:\n  pebble:\n    image: "%s:old"\n' "$repo" > compose.release.yaml
+          "${dc[@]}" up -d --no-build --pull never
+          "${dc[@]}" exec -T pebble sh -c 'echo kept > /app/data/probe'
+          id_now() { "${dc[@]}" ps -q pebble; }
+          first=$(id_now)
+          rc=0
+          bash release invalid || rc=$?
+          [[ $rc == 64 && $(id_now) == "$first" ]]
+          rc=0
+          bash release "sha256:$(printf '%064d' 1)" || rc=$?
+          [[ $rc != 0 && $(id_now) == "$first" ]]
+          echo "PASS invalid and missing image"
+          bash release "$(cat good.digest)"
+          good=$(id_now)
+          [[ $good != "$first" && $(docker inspect -f '{{.Image}}' "$good") == "$(cat good.id)" ]]
+          bash release "$(cat good.digest)"
+          [[ $(id_now) == "$good" ]]
+          echo "PASS upgrade and repeat"
+          rc=0
+          bash release "$(cat bad.digest)" || rc=$?
+          [[ $rc == 1 && $(id_now) != "$good" ]]
+          [[ $(docker inspect -f '{{.Image}}' "$(id_now)") == "$(cat good.id)" ]]
+          test "$("${dc[@]}" exec -T pebble cat /app/data/probe)" = kept
+          echo "PASS rollback and volume"
