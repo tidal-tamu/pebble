@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+[[ $# == 1 && $1 =~ ^sha256:[a-f0-9]{64}$ ]] || exit 64
+cd /opt/pebble
+exec 9>.release.lock
+flock -n 9 || exit 75
+image="ghcr.io/tidal-tamu/pebble@$1"
+dc=(docker compose -p pebble -f compose.yaml -f compose.override.yaml)
+old_id=$("${dc[@]}" ps -q pebble)
+[[ -n $old_id ]]
+old=$(docker inspect -f '{{.Image}}' "$old_id")
+docker pull "$image"
+target=$(docker image inspect -f '{{.Id}}' "$image")
+[[ $old != "$target" ]] || { echo 'Already running'; exit 0; }
+docker tag "$old" pebble-rollback:previous
+echo "Previous image: $old"
+apply() {
+  local id state attempt
+  printf 'services:\n  pebble:\n    image: "%s"\n' "$1" > .release.tmp || return 1
+  mv .release.tmp compose.release.yaml || return 1
+  local -a run=("${dc[@]}" -f compose.release.yaml)
+  "${run[@]}" up -d --no-build --no-deps --pull never --force-recreate pebble || return 1
+  id=$("${run[@]}" ps -q pebble) || return 1
+  [[ -n $id && $id != "$old_id" ]] || return 1
+  for attempt in {1..30}; do
+    sleep 4
+    state=$(docker inspect -f '{{.Image}} {{.State.Running}} {{.RestartCount}}' "$id") || return 1
+    [[ $state == "$2 true 0" ]] || return 1
+    if docker logs "$id" 2>&1 | grep -F 'INFO __main__: Connected as ' >/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+if apply "$image" "$target"; then
+  echo 'Pebble connected'
+else
+  echo 'Failed to confirm Discord login. Restoring previous image.' >&2
+  apply pebble-rollback:previous "$old" || { echo 'Check rollback manually' >&2; exit 2; }
+  echo 'Previous image restored' >&2
+  exit 1
+fi

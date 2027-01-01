@@ -1,5 +1,7 @@
 # DigitalOcean deployment and operations
 
+For hosts using GHCR releases, follow [production approval and recovery](production-approval.md). The local build commands below apply only before migration.
+
 ## Deployment model
 
 The current club droplet also hosts HARP registration. On that shared host, use
